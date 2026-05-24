@@ -1,0 +1,58 @@
+HELP.md
+.gradle
+build/
+!gradle/wrapper/gradle-wrapper.jar
+!**/src/main/**/build/
+!**/src/test/**/build/
+
+### STS ###
+.apt_generated
+.classpath
+.factorypath
+.project
+.settings
+.springBeans
+.sts4-cache
+bin/
+!**/src/main/**/bin/
+!**/src/test/**/bin/
+
+### IntelliJ IDEA ###
+.idea
+*.iws
+*.iml
+*.ipr
+out/
+!**/src/main/**/out/
+!**/src/test/**/out/
+
+### NetBeans ###
+/nbproject/private/
+/nbbuild/
+/dist/
+/nbdist/
+/.nb-gradle/
+
+### VS Code ###
+.vscode/
+# === Gradle ===
+.gradle/
+build/
+# Исключение: jar Gradle Wrapper принято хранить в репозитории
+!gradle/wrapper/gradle-wrapper.jar
+
+# === IDE ===
+.idea/
+*.iml
+.vscode/
+
+# === Node.js ===
+node_modules/
+
+# === Скомпилированный вывод (если bin используется для класс-файлов) ===
+bin/
+
+# === Сгенерированные/загружаемые во время работы данные ===
+# Если в attachments хранятся временные файлы или письма,
+# их не нужно коммитить. Если же это часть исходников – убери строку.
+attachments/

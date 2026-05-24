@@ -1,0 +1,2 @@
+ALTER TABLE email_attachments
+ALTER COLUMN size TYPE BIGINT;
