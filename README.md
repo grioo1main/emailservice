@@ -1,93 +1,96 @@
-# Email Service
 
-Микросервис для асинхронной рассылки электронных писем с поддержкой вложений, retry-механизма и мониторинга доставки.
+# 📧 Email Service
 
-## Стек
-
-| Компонент         | Технология                          |
-|-------------------|-------------------------------------|
-| Framework         | Spring Boot 4.0, Java 21            |
-| База данных       | PostgreSQL 16 + Flyway              |
-| ORM               | Spring Data JPA (Hibernate)         |
-| Брокер сообщений  | Apache Kafka                        |
-| Объектное хранилище | MinIO (S3-compatible API)         |
-| SMTP              | Spring Mail (JavaMailSender)        |
-| Сборка            | Gradle                              |
+> **Надёжный микросервис отправки email** с гарантией доставки через паттерн *Transactional Outbox*, Kafka-ретраями и хранением вложений в MinIO.
 
 ## Архитектура
 
 ```
-Client
-  │
-  ▼  POST /api/emails/send
-REST Controller
-  │
-  ▼  сохранение в БД (status=PENDING)
-PostgreSQL
-  │
-  ▼  OutboxRelayService (каждые 3с)
-Kafka: email-send
-  │
-  ▼  KafkaConsumer
-SMTP Server ──► MinIO (скачать вложения)
+HTTP Client
+    │
+    ▼
+EmailController          ← REST API (multipart/form-data)
+    │
+    ▼
+EmailService             ← Бизнес-логика: создание, отправка, retry
+    │
+    ├──► EmailRepository  ← JPA / PostgreSQL
+    │
+    └──► MinioStorageService ← S3-совместимое хранение вложений
+    
+OutboxRelayService       ← Планировщик: PENDING → QUEUED → Kafka
+    │
+    ▼
+KafkaProducer ──────────► topic: email-send
+                               │
+                          KafkaConsumer
+                               │
+                          EmailService.sendEmail()
+                               │
+                     ┌─────────┴──────────┐
+                   SENT                 retry-topic (×5)
+                                            │
+                                         DLT-topic
+                                            │
+                                    EmailService.markAsFailed()
 ```
 
-### Transactional Outbox
+### Ключевой паттерн: Transactional Outbox
 
-Письмо сохраняется в PostgreSQL со статусом `PENDING`. `OutboxRelayService` каждые 3 секунды читает пачку писем, переводит их в `QUEUED` и **только после коммита транзакции** публикует ID в Kafka. Это исключает ситуацию «Kafka получила сообщение, но БД откатилась».
+Запись в Kafka происходит **только после коммита транзакции БД**. Это исключает ситуацию, когда письмо попало в очередь, но не сохранилось в базе (или наоборот). Механизм реализован через `TransactionSynchronizationManager.registerSynchronization`.
 
-### Retry
+---
 
-Kafka автоматически повторяет неудачные отправки 5 раз с экспоненциальным back-off:
-`1s → 4s → 16s → 64s → 64s`. После исчерпания попыток письмо переходит в статус `DLT`.
+## Стек технологий
 
-Некоторые ошибки (AuthenticationFailedException, FileNotFoundException) считаются неустранимыми — такие письма сразу уходят в DLT без ретраев.
+| Компонент | Технология |
+|-----------|------------|
+| Framework | Spring Boot 3.x |
+| База данных | PostgreSQL + Spring Data JPA |
+| Миграции | Flyway |
+| Очередь | Apache Kafka + Spring Kafka |
+| Хранилище вложений | MinIO (AWS S3 SDK v2) |
+| SMTP | Spring JavaMailSender |
+| Утилиты | Lombok, Jakarta Validation |
+| Тесты | JUnit 5, Mockito, AssertJ |
 
-### Recovery Job
+---
 
-Каждую минуту письма, зависшие в статусе `QUEUED` или `SENDING` дольше 10 минут, автоматически возвращаются в `PENDING`. Защищает от потери писем при аварийном завершении процесса.
+## Возможности
 
-### MinIO
+- **Гарантированная доставка** — Transactional Outbox: письмо не потеряется при падении сервиса между записью в БД и публикацией в Kafka
+- **Автоматические ретраи** — 5 попыток с экспоненциальным back-off (1s → 4s → 16s → 64s → 64s)
+- **Dead Letter Topic** — письма, не доставленные после всех попыток, сохраняются в БД со статусом `DLT` и типом ошибки (`AUTH`, `NETWORK`, `CODE_BUG`)
+- **Ручной retry** — API для повторной постановки DLT-письма в очередь
+- **Вложения** — до 5 вложений суммарным объёмом до 25 МБ; файлы хранятся в MinIO
+- **HTML и plain-text** — переключение через флаг `isHtml`
+- **Приоритизация** — поле `priority` (1–10) позволяет расширить обработку по приоритету
+- **Recovery Job** — каждую минуту возвращает "зависшие" письма (QUEUED/SENDING > 10 мин) в PENDING
+- **Идемпотентность** — пессимистичная блокировка (`SELECT FOR UPDATE`) предотвращает двойную отправку
+- **Классификация ошибок** — автоматическое определение причины сбоя (AUTH / NETWORK / CODE_BUG)
+- **Структурированные ошибки** — единый формат ответа с кодом, сообщением и деталями
 
-Вложения писем хранятся в MinIO — S3-совместимом объектном хранилище. При создании письма файлы загружаются в бакет по ключу `emails/<UUID>_<имя_файла>`. При SMTP-отправке вложения скачиваются из MinIO непосредственно перед отправкой. Бакет создаётся автоматически при старте приложения, если его нет.
+---
 
-## Статусы письма
-
-```
-PENDING → QUEUED → SENDING → SENT
-                       │
-                    (ошибка)
-                       │
-                    PENDING (retry) ──► ... ──► DLT
-```
-
-| Статус    | Описание                                            |
-|-----------|-----------------------------------------------------|
-| PENDING   | Создано, ожидает постановки в Kafka                 |
-| QUEUED    | ID отправлен в Kafka, ждёт consumer'а               |
-| SENDING   | Consumer захватил письмо, выполняется SMTP-отправка  |
-| SENT      | Успешно отправлено                                  |
-| DLT       | Dead Letter — все попытки исчерпаны                 |
-| FAILED    | Зарезервирован для ручной отмены через API          |
-| CANCELLED | Отменено вручную                                    |
+---
 
 ## API
 
 ### POST `/api/emails/send`
 
-Поставить письмо в очередь. Принимает `multipart/form-data`.
+Создаёт письмо и ставит его в очередь на отправку.
 
-**Параметры:**
+**Content-Type:** `multipart/form-data`
 
-| Поле           | Тип     | Обязательный | Ограничения                 |
-|----------------|---------|--------------|-----------------------------|
-| recipientEmail | String  | ✅           | Валидный email              |
-| subject        | String  | ✅           | Макс. 255 символов          |
-| body           | String  | ❌           | Макс. 10 000 символов       |
-| isHtml         | Boolean | ❌           | По умолчанию `false`        |
-| priority       | Integer | ❌           | 1–10, по умолчанию `5`      |
-| replyTo        | String  | ❌           | Адрес для ответа            |
-| file           | File[]  | ❌           | Вложения, макс. **5 МБ**/файл |
+| Поле | Тип | Обязательно | Описание |
+|------|-----|-------------|----------|
+| `recipientEmail` | string | ✅ | Email получателя |
+| `subject` | string (max 255) | ✅ | Тема письма |
+| `body` | string (max 10000) | ⬜ | Тело письма |
+| `isHtml` | boolean | ⬜ | HTML-форматирование (default: false) |
+| `priority` | integer (1–10) | ⬜ | Приоритет (default: 5) |
+| `replyTo` | string | ⬜ | Reply-To адрес |
+| `file` | multipart[] | ⬜ | Вложения (макс. 5 МБ каждое) |
 
 **Ответ `202 Accepted`:**
 ```json
@@ -101,7 +104,7 @@ PENDING → QUEUED → SENDING → SENT
 
 ### GET `/api/emails/dlt`
 
-Получить список писем в Dead Letter (все попытки исчерпаны).
+Возвращает список писем, не доставленных после всех попыток.
 
 **Ответ `200 OK`:**
 ```json
@@ -109,12 +112,13 @@ PENDING → QUEUED → SENDING → SENT
   {
     "id": 7,
     "recipientEmail": "user@example.com",
-    "subject": "Test",
+    "subject": "Важное уведомление",
     "status": "DLT",
     "attemptCount": 5,
-    "lastError": "Connection refused",
-    "failType": "NETWORK",
-    "createdAt": "2025-01-15T12:00:00"
+    "lastError": "Authentication failed (535)",
+    "failType": "AUTH",
+    "createdAt": "2026-05-24T10:00:00",
+    "sentAt": null
   }
 ]
 ```
@@ -123,7 +127,7 @@ PENDING → QUEUED → SENDING → SENT
 
 ### POST `/api/emails/retry/{id}`
 
-Поставить письмо на повторную отправку. Сбрасывает счётчик попыток, работает для любого статуса.
+Вручную перезапускает доставку письма из DLT.
 
 **Ответ `202 Accepted`:**
 ```json
@@ -135,131 +139,110 @@ PENDING → QUEUED → SENDING → SENT
 
 ---
 
-### GET `/actuator/health`
+### Формат ошибок
 
-Healthcheck через Spring Actuator.
+Все ошибки возвращаются в едином формате:
 
-## Запуск
-
-### Инфраструктура (Docker Compose)
-
-```yaml
-services:
-  postgres:
-    image: postgres:16
-    environment:
-      POSTGRES_DB: EmailDB
-      POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: 1234567890
-    ports:
-      - "5433:5432"
-
-  kafka:
-    image: confluentinc/cp-kafka:7.6.0
-    environment:
-      KAFKA_BROKER_ID: 1
-      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
-      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://localhost:9092
-      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
-    ports:
-      - "9092:9092"
-    depends_on:
-      - zookeeper
-
-  zookeeper:
-    image: confluentinc/cp-zookeeper:7.6.0
-    environment:
-      ZOOKEEPER_CLIENT_PORT: 2181
-
-  minio:
-    image: minio/minio
-    command: server /data --console-address ":9001"
-    environment:
-      MINIO_ROOT_USER: minioadmin
-      MINIO_ROOT_PASSWORD: minioadmin
-    ports:
-      - "9000:9000"
-      - "9001:9001"
-
-  mailhog:
-    image: mailhog/mailhog
-    ports:
-      - "1025:1025"   # SMTP
-      - "8025:8025"   # Web UI
-```
-
-### Переменные окружения
-
-| Переменная      | По умолчанию          | Описание                |
-|-----------------|-----------------------|-------------------------|
-| DB_USERNAME     | postgres              | Пользователь PostgreSQL |
-| DB_PASSWORD     | 1234567890            | Пароль PostgreSQL       |
-| KAFKA_BOOTSTRAP | localhost:9092        | Kafka bootstrap servers |
-| SMTP_HOST       | localhost             | SMTP-сервер             |
-| SMTP_PORT       | 1025                  | SMTP-порт               |
-| SMTP_USERNAME   | no-reply@luminar.ru   | Адрес отправителя       |
-| SMTP_PASSWORD   | (пусто)               | Пароль SMTP             |
-| S3_ENDPOINT     | http://localhost:9000 | MinIO endpoint          |
-| S3_ACCESS_KEY   | minioadmin            | MinIO access key        |
-| S3_SECRET_KEY   | minioadmin            | MinIO secret key        |
-| S3_BUCKET       | email-attachments     | Бакет для вложений      |
-
-### Сборка и запуск
-
-```bash
-# Запуск в dev-режиме
-./gradlew bootRun
-
-# Сборка и запуск jar
-./gradlew build
-java -jar build/libs/emailservice-0.0.1-SNAPSHOT.jar
-```
-
-### Тесты
-
-```bash
-./gradlew test
-```
-
-## Структура проекта
-
-```
-src/main/java/ru/lum1nar/emailservice/
-├── controller/         # REST-контроллеры
-├── service/            # Бизнес-логика
-│   └── kafka/          # Kafka producer/consumer
-├── entity/             # JPA-сущности
-├── dto/                # Request/Response объекты
-├── mapper/             # Entity → DTO
-├── repository/         # Spring Data репозитории
-├── config/             # Конфигурации (Kafka, S3, Scheduler)
-├── exception/          # Иерархия исключений + ErrorCode
-└── handler/            # GlobalExceptionHandler
-
-src/main/resources/
-├── application.properties
-└── db/migration/       # Flyway SQL-миграции
+```json
+{
+  "timestamp": "2026-05-24T10:15:30Z",
+  "code": "FILE_TOO_LARGE",
+  "message": "Размер файла превышает допустимый лимит 5 МБ",
+  "details": {
+    "file": "report.pdf",
+    "maxSize": "5MB"
+  }
+}
 ```
 
 ---
 
-## Известные ограничения и план улучшений
+## Жизненный цикл письма
 
-### Текущие ограничения
+```
+POST /send
+    │
+    ▼
+PENDING ──(OutboxRelay, 3s)──► QUEUED ──(Kafka consumer)──► SENDING
+                                                                │
+                              ┌─────────────────────────────────┤
+                              │                                 │
+                           SENT ✅                    ошибка → retry
+                                                          │
+                                              исчерпаны попытки
+                                                          │
+                                                        DLT ❌
+                                                          │
+                                             POST /retry/{id}
+                                                          │
+                                                       PENDING 🔁
+```
 
-- **Нет аутентификации** — API полностью открыт, любой может поставить письмо в очередь или посмотреть DLT.
-- **Нет API-документации** — эндпоинты не задокументированы в машиночитаемом формате, что усложняет интеграцию.
-- **Нет лимита на количество вложений** — клиент может прислать произвольное количество файлов в одном запросе.
-- **Нет метрик** — невозможно отследить размер очереди, процент успешных отправок и latency без ручного парсинга логов.
+**Зависшие письма** (QUEUED или SENDING > 10 мин без движения) автоматически возвращаются в `PENDING` Recovery Job'ом.
 
-### План улучшений
+---
 
-1. **API-документация (Swagger/OpenAPI)** — подключить SpringDoc OpenAPI, добавить аннотации `@Operation`, `@ApiResponse` на контроллер. Дать возможность тестировать API через Swagger UI без Postman.
+## Преимущества
 
-2. **Аутентификация и авторизация** — добавить Spring Security с JWT-токенами. Разграничить роли: `SENDER` (отправка писем) и `ADMIN` (просмотр DLT, ручной retry).
+### Надёжность
+- **At-least-once delivery** через Transactional Outbox + Kafka ретраи
+- Идемпотентный потребитель с пессимистичной блокировкой исключает дублирование
+- Recovery Job страхует от потери сообщений при падении Kafka-продюсера
 
-3. **Метрики и мониторинг** — интегрировать Micrometer с экспортом в Prometheus. Добавить кастомные счётчики: `emails.sent.total`, `emails.failed.total`, `outbox.queue.size`. Настроить дашборд в Grafana.
+### Устойчивость к сбоям
+- Экспоненциальный back-off снижает нагрузку на SMTP при временных сбоях
+- Автоматическая классификация ошибок (AUTH / NETWORK / CODE_BUG) упрощает диагностику
+- DLT сохраняет письма вместо их потери, ручной retry не требует передеплоя
 
-4. **Ограничение количества вложений и улучшение валидации** — добавить максимальное количество файлов на письмо (например, 5), валидацию MIME-типов (разрешённые расширения), суммарный лимит размера всех вложений.
-#   e m a i l s e r v i c e  
- 
+### Расширяемость
+- Поле `priority` готово к реализации приоритетной обработки
+- Поле `scheduledAt` предусмотрено для отложенной отправки
+- Независимое хранилище вложений (MinIO) легко заменяется на любой S3-совместимый сервис
+
+### Наблюдаемость
+- Структурированные логи на каждом этапе с ID письма
+- Единый формат HTTP-ошибок со стеком причин (`details`)
+- Статус письма отражает его реальное состояние в каждый момент времени
+
+
+
+## Структура проекта
+
+```
+src/
+├── main/java/ru/lum1nar/emailservice/
+│   ├── config/
+│   │   ├── KafkaTopicConfig.java       # Объявление топиков Kafka
+│   │   ├── S3Config.java               # Настройка S3/MinIO клиента
+│   │   └── SchedulerConfig.java        # Включение @Scheduled
+│   ├── controller/
+│   │   └── EmailController.java        # REST API
+│   ├── dto/                            # Request/Response объекты
+│   ├── entity/
+│   │   ├── Email.java                  # Основная сущность с аудитом
+│   │   ├── EmailAttachment.java        # Вложения (1:N к Email)
+│   │   ├── EmailStatus.java            # PENDING→QUEUED→SENDING→SENT/DLT
+│   │   └── FailType.java               # AUTH / NETWORK / CODE_BUG
+│   ├── exception/                      # Иерархия исключений + ErrorCode
+│   ├── handler/
+│   │   └── GlobalExceptionHandler.java # Централизованная обработка ошибок
+│   ├── mapper/
+│   │   └── EmailMapper.java            # Entity → DTO
+│   ├── repository/
+│   │   └── EmailRepository.java        # JPA + PESSIMISTIC_WRITE lock
+│   └── service/
+│       ├── EmailService.java           # Создание, отправка, DLT, retry
+│       ├── MinioStorageService.java    # Upload/download вложений
+│       ├── OutboxRelayService.java     # Outbox + Recovery планировщик
+│       └── kafka/
+│           ├── KafkaConsumer.java      # @RetryableTopic consumer
+│           └── KafkaProducer.java      # Публикация ID в очередь
+├── main/resources/
+│   ├── application.properties
+│   └── db/migration/                   # Flyway миграции V1–V13
+└── test/java/ru/lum1nar/emailservice/
+    ├── controller/EmailControllerTest.java
+    ├── service/EmailServiceTest.java
+    ├── service/OutboxRelayServiceTest.java
+    └── service/kafka/KafkaConsumerTest.java
+```
